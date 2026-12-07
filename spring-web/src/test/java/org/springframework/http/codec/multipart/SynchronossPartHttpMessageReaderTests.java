@@ -22,9 +22,11 @@ import java.io.UncheckedIOException;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -209,10 +211,46 @@ public class SynchronossPartHttpMessageReaderTests extends AbstractLeakCheckingT
 		);
 	}
 
+	@Test // CVE-2021-22118
+	void fileStorageDirectoryIsNotShared() throws IOException {
+		Path tempDirectory = Paths.get(System.getProperty("java.io.tmpdir"));
+		Path sharedDirectory = tempDirectory.resolve("nio-file-upload");
+		Set<Path> sharedFilesBefore = listFiles(sharedDirectory, "*");
+		Set<Path> directoriesBefore = listFiles(tempDirectory, "synchronoss-file-upload-*");
+
+		SynchronossPartHttpMessageReader synchronossReader = new SynchronossPartHttpMessageReader();
+		MultipartHttpMessageReader multipartReader = new MultipartHttpMessageReader(synchronossReader);
+		byte[] content = new byte[synchronossReader.getMaxInMemorySize() * 2];
+		MultipartBodyBuilder partsBuilder = new MultipartBodyBuilder();
+		partsBuilder.part("filePart", new ByteArrayResource(content)).filename("large.bin");
+
+		MultiValueMap<String, Part> parts = multipartReader.readMono(
+				PARTS_ELEMENT_TYPE, generateMultipartRequest(partsBuilder), emptyMap()).block();
+		assertThat(parts).containsOnlyKeys("filePart");
+
+		// Part bodies larger than maxInMemorySize must not be written to the shared temp directory
+		assertThat(listFiles(sharedDirectory, "*")).isEqualTo(sharedFilesBefore);
+
+		// ... but to a newly created directory that is accessible by the current user only
+		Set<Path> directories = listFiles(tempDirectory, "synchronoss-file-upload-*");
+		directories.removeAll(directoriesBefore);
+		assertThat(directories).hasSize(1);
+		Path fileStorageDirectory = directories.iterator().next();
+		assertThat(listFiles(fileStorageDirectory, "*")).isNotEmpty();
+		if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+			assertThat(Files.getPosixFilePermissions(fileStorageDirectory)).containsOnly(
+					PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE);
+		}
+
+		DataBuffer buffer = DataBufferUtils.join(parts.getFirst("filePart").content()).block();
+		assertThat(buffer.readableByteCount()).isEqualTo(content.length);
+		DataBufferUtils.release(buffer);
+	}
+
 	@Test // CVE-2026-22740
 	void discardedPartsAreDeleted() {
-		Path uploadDirectory = Paths.get(System.getProperty("java.io.tmpdir"), "nio-file-upload");
-		Set<Path> filesBefore = listFiles(uploadDirectory, "nio-body-*");
+		Path tempDirectory = Paths.get(System.getProperty("java.io.tmpdir"));
+		Set<Path> directoriesBefore = listFiles(tempDirectory, "synchronoss-file-upload-*");
 
 		SynchronossPartHttpMessageReader synchronossReader = new SynchronossPartHttpMessageReader();
 		MultipartHttpMessageReader multipartReader = new MultipartHttpMessageReader(synchronossReader);
@@ -235,8 +273,10 @@ public class SynchronossPartHttpMessageReaderTests extends AbstractLeakCheckingT
 				Flux.range(0, (cut + 4095) / 4096).map(i ->
 						this.bufferFactory.wrap(Arrays.copyOfRange(body, i * 4096, Math.min(cut, (i + 1) * 4096)))),
 				Flux.defer(() -> {
-					storedFiles.addAll(listFiles(uploadDirectory, "nio-body-*"));
-					storedFiles.removeAll(filesBefore);
+					// Part bodies are stored in a directory created for the reader (CVE-2021-22118)
+					Set<Path> directories = listFiles(tempDirectory, "synchronoss-file-upload-*");
+					directories.removeAll(directoriesBefore);
+					directories.forEach(directory -> storedFiles.addAll(listFiles(directory, "nio-body-*")));
 					return Flux.error(new IllegalStateException("connection reset"));
 				}));
 		ServerHttpRequest truncatedRequest = MockServerHttpRequest.post("/")
